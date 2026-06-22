@@ -1,249 +1,280 @@
 # src/states/combat_state.py
 import math
+import random
 import pygame
-import pygame_gui
-from pygame_gui.elements import UIButton, UITextBox
+import src.config as config
+from src.core.global_state import GlobalState
 
-from src.config import COLOR_HP_BG, COLOR_HP_FILL, COLOR_HP_FILL_ENEMY
+SPECIAL_COST = 2
+SPECIAL_MULT = 2.5
 
 
 class CombatState:
-    """
-    Боевая система.
-
-    HP игрока и врага хранятся непосредственно в их сущностях
-    (player.hp / enemy.hp), поэтому весь прогресс боя сохраняется
-    в общем мире, а не теряется при выходе из CombatState.
-    """
-
     def __init__(self, previous_state, enemy):
         self.previous_state = previous_state
         self.enemy = enemy
         self.player = previous_state.player
 
-        # Получаем экран
-        self.surface = pygame.display.get_surface()
-        self.W, self.H = self.surface.get_size()
-
-        # Инициализация менеджера интерфейса pygame_gui
-        self.ui_manager = pygame_gui.UIManager((self.W, self.H))
+        self.W = config.SCREEN_WIDTH
+        self.H = config.SCREEN_HEIGHT
 
         self.turn = "player"
-        # Когда игрок защищается, следующий удар врага наносит меньше урона
+        self.selected = 0
         self.player_defending = False
+        self.enemy_defending = False
+        self.enemy_timer = 0
 
-        # --- НАСТРОЙКА КООРДИНАТ ИНТЕРФЕЙСА (По твоему скетчу) ---
+        self._shake_x = 0
+        self._shake_y = 0
+        self._shake_timer = 0.0
+        self._flash_timer = 0.0
+        self._flash_who = ""
 
-        # 1. Левый нижний угол: Круг действий
-        self.action_center = (180, self.H - 160)
-        btn_w, btn_h = 110, 40
-
-        # Расставляем кнопки крестиком внутри воображаемого круга
-        self.attack_btn = UIButton(
-            relative_rect=pygame.Rect((self.action_center[0] - btn_w // 2, self.action_center[1] - 80), (btn_w, btn_h)),
-            text=f'Атака ({self.player.weapon_name})',
-            manager=self.ui_manager,
-            tool_tip_text='Нанести удар пробудившимся оружием'
-        )
-        self.defend_btn = UIButton(
-            relative_rect=pygame.Rect((self.action_center[0] - btn_w // 2, self.action_center[1] + 40), (btn_w, btn_h)),
-            text='Защита',
-            manager=self.ui_manager
-        )
-        self.item_btn = UIButton(
-            relative_rect=pygame.Rect((self.action_center[0] - btn_w - 10, self.action_center[1] - 20), (btn_w, btn_h)),
-            text='Предметы',
-            manager=self.ui_manager
-        )
-        self.special_btn = UIButton(
-            relative_rect=pygame.Rect((self.action_center[0] + 10, self.action_center[1] - 20), (btn_w, btn_h)),
-            text='Спец. прием',
-            manager=self.ui_manager
+        self.log = (
+            f"{self.enemy.name} преграждает путь. "
+            f"Совет: Предметы тратят 1 эссенцию — восстанавливают HP."
         )
 
-        # 2. Посередине снизу: Диалоговое окно (широкое)
-        dialog_w = self.W - self.action_center[0] - 220
-        self.log_box = UITextBox(
-            html_text=(
-                f"<font color='#E0A0FF'><b>{self.enemy.name}</b></font> "
-                f"преграждает вам путь. Из-под её маски сочится багровая эссенция..."
-            ),
-            relative_rect=pygame.Rect((360, self.H - 180), (dialog_w, 140)),
-            manager=self.ui_manager
-        )
-
-        # 3. Правый верхний угол: Позиция врага
-        self.enemy_center = (self.W - 200, 200)
-
-        # Шрифт для HP-баров
         pygame.font.init()
-        self.hp_font = pygame.font.SysFont("Courier New", 18, bold=True)
+        self.font = pygame.font.SysFont("Courier New", 18, bold=True)
+        self.font_log = pygame.font.SysFont("Courier New", 15)
+        self.font_small = pygame.font.SysFont("Courier New", 13)
+
+    def _actions(self):
+        return [
+            "Атака",
+            "Защита",
+            f"Предметы (эсс: {self.player.essence})",
+            f"Спец. приём (эсс: {SPECIAL_COST})",
+        ]
 
     def handle_events(self, events):
         for event in events:
-            self.ui_manager.process_events(event)
-
-            if event.type == pygame_gui.UI_BUTTON_PRESSED:
-                if self.turn == "player":
-                    if event.ui_element == self.attack_btn:
-                        self.execute_attack()
-                    elif event.ui_element == self.defend_btn:
-                        self.player_defending = True
-                        self.log_box.set_text("Вы уходите в глухую оборону... Следующий удар будет слабее.")
-                        self.pass_turn_to_enemy()
-                    elif event.ui_element == self.item_btn:
-                        self.use_item()
-                    elif event.ui_element == self.special_btn:
-                        self.log_box.set_text("Кровь предков еще недостаточно пробудилась для спец. приема.")
-
+            if event.type == pygame.KEYDOWN and self.turn == "player":
+                if event.key in (pygame.K_UP, pygame.K_w):
+                    self.selected = (self.selected - 1) % 4
+                elif event.key in (pygame.K_DOWN, pygame.K_s):
+                    self.selected = (self.selected + 1) % 4
+                elif event.key == pygame.K_RETURN:
+                    if self.selected == 0:
+                        self._do_attack()
+                    elif self.selected == 1:
+                        self._do_defend()
+                    elif self.selected == 2:
+                        self._do_item()
+                    elif self.selected == 3:
+                        self._do_special()
         return self
 
-    def execute_attack(self):
-        damage = self.player.attack_power
-        died = self.enemy.take_damage(damage)
-        self.log_box.set_text(
-            f"Вы бьете {self.player.weapon_name.lower()}! Нанесено {damage} урона. "
-            f"У врага осталось {max(0, self.enemy.hp)}/{self.enemy.max_hp} HP."
+    def _hit_effect(self, who):
+        self._shake_timer = 0.3
+        self._flash_timer = 0.15
+        self._flash_who = who
+
+    def _do_attack(self):
+        damage = self.player.get_attack_power()
+        if self.enemy_defending:
+            damage = max(1, damage // 2)
+            self.enemy_defending = False
+        self.enemy.take_damage(damage)
+        self._hit_effect("enemy")
+        self.log = (
+            f"Вы бьёте {self.player.get_weapon_name().lower()}! Урон: {damage}. "
+            f"У врага {max(0, self.enemy.hp)}/{self.enemy.max_hp} HP."
         )
-        if not died:
-            self.pass_turn_to_enemy()
+        if self.enemy.is_alive():
+            self._pass_turn()
 
-    def use_item(self):
+    def _do_defend(self):
+        self.player_defending = True
+        self.log = "Глухая оборона. Следующий удар будет слабее."
+        self._pass_turn()
+
+    def _do_item(self):
         if self.player.use_essence(1):
-            heal_amount = 20
-            self.player.heal(heal_amount)
-            self.log_box.set_text(
-                f"Вы выпиваете остатки эссенции из пробирки. "
-                f"Стабильность восстановлена: {self.player.hp}/{self.player.max_hp} HP."
-            )
-            self.pass_turn_to_enemy()
+            self.player.heal(20)
+            self.log = f"Эссенция из пробирки. HP: {self.player.hp}/{self.player.max_hp}."
+            self._pass_turn()
         else:
-            self.log_box.set_text("У вас нет эссенции, чтобы использовать как предмет.")
+            self.log = "Нет эссенции."
 
-    def pass_turn_to_enemy(self):
-        # Блокируем кнопки
-        self.attack_btn.disable()
-        self.defend_btn.disable()
-        self.item_btn.disable()
-        self.special_btn.disable()
+    def _do_special(self):
+        if self.player.use_essence(SPECIAL_COST):
+            damage = int(self.player.get_attack_power() * SPECIAL_MULT)
+            if self.enemy_defending:
+                damage = max(1, damage // 2)
+                self.enemy_defending = False
+            self.enemy.take_damage(damage)
+            self._hit_effect("enemy")
+            self.log = (
+                f"Кровь предков пробуждается! Критический удар: {damage}! "
+                f"У врага {max(0, self.enemy.hp)}/{self.enemy.max_hp} HP."
+            )
+            if self.enemy.is_alive():
+                self._pass_turn()
+        else:
+            self.log = f"Нужно {SPECIAL_COST} эссенции для спец. приёма."
 
+    def _pass_turn(self):
         self.turn = "enemy"
         self.enemy_timer = pygame.time.get_ticks()
 
     def update(self, dt):
-        # Конвертация времени для pygame_gui
-        time_delta = dt / 1000.0 if dt > 10 else dt
-        self.ui_manager.update(time_delta)
+        if self._shake_timer > 0:
+            self._shake_timer -= dt
+            self._shake_x = random.randint(-4, 4)
+            self._shake_y = random.randint(-4, 4)
+        else:
+            self._shake_x = 0
+            self._shake_y = 0
 
-        # Проверка победы
+        if self._flash_timer > 0:
+            self._flash_timer -= dt
+
         if not self.enemy.is_alive():
-            print(f"[СЮЖЕТ] {self.enemy.name} повержена! Получен фрагмент записи.")
-            if self.player.collect_fragment(self.enemy.fragment_id):
-                self.log_box.set_text(
-                    "Враг повержен. На диктофон записан новый обрывок крика... "
-                    f"Фрагментов собрано: {len(self.player.lore_fragments)}/{len(self.enemy.LORE_FRAGMENTS)}."
-                )
+            is_new = GlobalState.collect_fragment(self.enemy.fragment_id)
+            if is_new:
+                self.player.add_essence(1)
+                GlobalState.save(self.player)
             if self.enemy in self.previous_state.enemies:
                 self.previous_state.enemies.remove(self.enemy)
             self.player.is_moving = False
             return self.previous_state
 
-        # Логика врага
         if self.turn == "enemy":
-            current_time = pygame.time.get_ticks()
-            if current_time - getattr(self, 'enemy_timer', current_time) > 2000:  # Ждем 2 секунды
-                damage = self.enemy.damage
-                if self.player_defending:
-                    damage = max(1, damage // 2)
-                    self.player_defending = False
+            if pygame.time.get_ticks() - self.enemy_timer > 1500:
+                action = self.enemy.choose_combat_action(self.player)
+                died = False
 
-                died = self.player.take_damage(damage)
-                self.log_box.set_text(
-                    f"Душа разрывает ваш разум! Урон: {damage}. "
-                    f"Стабильность: {max(0, self.player.hp)}/{self.player.max_hp}."
-                )
+                if action == "defend":
+                    self.enemy_defending = True
+                    self.log = "Душа окутывается багровой дымкой... Следующий удар ослабнет."
+                elif action == "heavy":
+                    damage = int(self.enemy.damage * 1.5)
+                    if self.player_defending:
+                        damage = max(1, damage // 2)
+                        self.player_defending = False
+                    died = self.player.take_damage(damage)
+                    self._hit_effect("player")
+                    self.log = f"Яростный удар! Урон: {damage}. HP: {max(0, self.player.hp)}/{self.player.max_hp}."
+                else:
+                    damage = self.enemy.damage
+                    if self.player_defending:
+                        damage = max(1, damage // 2)
+                        self.player_defending = False
+                    died = self.player.take_damage(damage)
+                    self._hit_effect("player")
+                    self.log = f"Душа атакует! Урон: {damage}. HP: {max(0, self.player.hp)}/{self.player.max_hp}."
 
-                # Возвращаем ход
-                self.attack_btn.enable()
-                self.defend_btn.enable()
-                self.item_btn.enable()
-                self.special_btn.enable()
                 self.turn = "player"
-
                 if died:
-                    return self.handle_player_death()
+                    return self._handle_death()
 
         return self
 
-    def handle_player_death(self):
-        """
-        ГГ не умирает окончательно - "рассинхрон" выбрасывает его обратно
-        в Люмину. Тело частично восстанавливается, но трип прерван.
-        """
-        print("[СЮЖЕТ] Стабильность достигла нуля! Принудительный рассинхрон.")
+    def _handle_death(self):
         self.player.heal(self.player.max_hp // 2)
         self.previous_state.exit_eden(forced=True)
         return self.previous_state
 
-    # --- ВСПОМОГАТЕЛЬНАЯ ФУНКЦИЯ КРАСИВОЙ ОТРИСОВКИ ---
-    def draw_glowing_circle(self, surface, color, center, radius):
-        # Тень с жестким смещением (Shadow)
-        pygame.draw.circle(surface, (10, 5, 20), (center[0] + 8, center[1] + 8), radius)
-        # Основной фон круга (Темно-пурпурный)
-        pygame.draw.circle(surface, (35, 15, 45), center, radius)
-        # Светящаяся рамка
-        pygame.draw.circle(surface, color, center, radius, 3)
-        pygame.draw.circle(surface, (255, 255, 255), center, radius - 2, 1)  # Тонкий белый блик
-
-    def draw_hp_bar(self, surface, center, width, height, current, maximum, fill_color, label):
-        x = center[0] - width // 2
-        y = center[1]
-
-        ratio = max(0.0, min(1.0, current / maximum)) if maximum > 0 else 0.0
-
-        bg_rect = pygame.Rect(x, y, width, height)
-        fill_rect = pygame.Rect(x, y, int(width * ratio), height)
-
-        pygame.draw.rect(surface, COLOR_HP_BG, bg_rect, border_radius=4)
-        pygame.draw.rect(surface, fill_color, fill_rect, border_radius=4)
-        pygame.draw.rect(surface, (255, 255, 255), bg_rect, 2, border_radius=4)
-
-        label_surf = self.hp_font.render(f"{label}: {max(0, current)}/{maximum}", True, (255, 255, 255))
-        surface.blit(label_surf, (x, y - 22))
-
     def draw(self, surface):
-        # 1. Заливаем фон багровым светом Эдема
-        surface.fill((25, 5, 35))
+        surface.fill(config.COLOR_BG_EDEN)
 
-        # 2. Отрисовка декоративного круга под кнопками действий (Слева снизу)
-        self.draw_glowing_circle(surface, (150, 50, 200), self.action_center, 130)
+        self._draw_enemy(surface)
+        self._draw_hp_bars(surface)
+        self._draw_actions(surface)
+        self._draw_log(surface)
+        self._draw_flash(surface)
 
-        # 3. Отрисовка подложки под диалоговое окно (Посередине снизу)
-        dialog_bg_rect = pygame.Rect(355, self.H - 185, self.W - self.action_center[0] - 210, 150)
-        pygame.draw.rect(surface, (10, 5, 20), dialog_bg_rect.move(8, 8), border_radius=10)  # Тень
-        pygame.draw.rect(surface, (35, 15, 45), dialog_bg_rect, border_radius=10)  # Фон
-        pygame.draw.rect(surface, (150, 50, 200), dialog_bg_rect, 3, border_radius=10)  # Рамка
+    def _draw_enemy(self, surface):
+        cx, cy = self.W - 200, 200
+        if self._flash_who == "enemy" and self._shake_timer > 0:
+            cx += self._shake_x
+            cy += self._shake_y
 
-        # 4. Отрисовка зоны врага (Справа сверху)
-        # Рисуем пульсирующий нимб за врагом
-        time_glow = (pygame.time.get_ticks() / 500)
-        pulse = abs(math.sin(time_glow)) * 10
+        pulse = abs(math.sin(pygame.time.get_ticks() / 500)) * 10
+        r = int(100 + pulse)
 
-        self.draw_glowing_circle(surface, (200, 50, 50), self.enemy_center, int(100 + pulse))
+        pygame.draw.circle(surface, config.COLOR_BOX_SHADOW, (cx + 8, cy + 8), r)
+        pygame.draw.circle(surface, config.COLOR_BG_EDEN, (cx, cy), r)
+        pygame.draw.circle(surface, (200, 50, 50), (cx, cy), r, 3)
 
-        # Заглушка спрайта врага (красный квадрат)
-        enemy_rect = pygame.Rect(self.enemy_center[0] - 50, self.enemy_center[1] - 50, 100, 100)
+        enemy_rect = pygame.Rect(cx - 50, cy - 50, 100, 100)
         pygame.draw.rect(surface, (255, 100, 100), enemy_rect, border_radius=15)
 
-        # 5. HP-бары игрока и врага
-        self.draw_hp_bar(
-            surface, (self.action_center[0], 40), 220, 22,
-            self.player.hp, self.player.max_hp, COLOR_HP_FILL, "ГГ"
-        )
-        self.draw_hp_bar(
-            surface, self.enemy_center, 200, 22,
-            self.enemy.hp, self.enemy.max_hp, COLOR_HP_FILL_ENEMY, self.enemy.name
-        )
+        name = self.font_small.render(self.enemy.name, True, config.COLOR_UI_TEXT)
+        surface.blit(name, (self.W - 200 - name.get_width() // 2, 280))
 
-        # 6. Отрисовка элементов pygame_gui (поверх всей нашей красоты)
-        self.ui_manager.draw_ui(surface)
+    def _draw_hp_bars(self, surface):
+        self._draw_bar(surface, 20, 20, 220, "ГГ",
+                       self.player.hp, self.player.max_hp, config.COLOR_HP_FILL)
+        self._draw_bar(surface, self.W - 240, 20, 220, self.enemy.name,
+                       self.enemy.hp, self.enemy.max_hp, config.COLOR_HP_FILL_ENEMY)
+
+    def _draw_bar(self, surface, x, y, w, label, current, maximum, color):
+        h = 18
+        ratio = max(0.0, min(1.0, current / maximum)) if maximum > 0 else 0.0
+        pygame.draw.rect(surface, config.COLOR_HP_BG, (x, y + 22, w, h), border_radius=4)
+        pygame.draw.rect(surface, color, (x, y + 22, int(w * ratio), h), border_radius=4)
+        pygame.draw.rect(surface, config.COLOR_UI_WHITE, (x, y + 22, w, h), 2, border_radius=4)
+        surface.blit(self.font.render(f"{label}: {max(0, current)}/{maximum}",
+                                      True, config.COLOR_UI_TEXT), (x, y))
+
+    def _draw_actions(self, surface):
+        box_x, box_y = 20, self.H - 200
+        box_w, box_h = 300, 180
+
+        pygame.draw.rect(surface, config.COLOR_BOX_BG, (box_x, box_y, box_w, box_h), border_radius=10)
+        pygame.draw.rect(surface, config.COLOR_BOX_EDGE, (box_x, box_y, box_w, box_h), 2, border_radius=10)
+
+        actions = self._actions()
+        for i, action in enumerate(actions):
+            if self.turn == "enemy":
+                color = config.COLOR_UI_MUTED
+            elif i == self.selected:
+                color = config.COLOR_UI_GOLD
+            else:
+                color = config.COLOR_UI_TEXT
+
+            prefix = "> " if i == self.selected and self.turn == "player" else "  "
+            surface.blit(self.font.render(prefix + action, True, color),
+                         (box_x + 14, box_y + 16 + i * 38))
+
+        hint_text = "Ход врага..." if self.turn == "enemy" else "↑↓ выбор  Enter действие"
+        hint = self.font_small.render(hint_text, True, config.COLOR_UI_MUTED)
+        surface.blit(hint, (box_x + 14, box_y + box_h - 24))
+
+    def _draw_log(self, surface):
+        box_x = 340
+        box_y = self.H - 200
+        box_w = self.W - box_x - 20
+        box_h = 180
+
+        pygame.draw.rect(surface, config.COLOR_BOX_BG, (box_x, box_y, box_w, box_h), border_radius=10)
+        pygame.draw.rect(surface, config.COLOR_BOX_EDGE, (box_x, box_y, box_w, box_h), 2, border_radius=10)
+
+        words = self.log.split()
+        lines, cur = [], ""
+        for w in words:
+            test = cur + (" " if cur else "") + w
+            if self.font_log.size(test)[0] > box_w - 28:
+                lines.append(cur)
+                cur = w
+            else:
+                cur = test
+        if cur:
+            lines.append(cur)
+
+        for i, line in enumerate(lines):
+            surface.blit(self.font_log.render(line, True, config.COLOR_UI_TEXT),
+                         (box_x + 14, box_y + 14 + i * 22))
+
+    def _draw_flash(self, surface):
+        if self._flash_timer <= 0:
+            return
+        flash = pygame.Surface((self.W, self.H), pygame.SRCALPHA)
+        if self._flash_who == "player":
+            flash.fill((255, 50, 50, 60))
+        else:
+            flash.fill((255, 255, 255, 50))
+        surface.blit(flash, (0, 0))
