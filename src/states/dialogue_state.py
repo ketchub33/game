@@ -47,10 +47,24 @@ class DialogueState:
             name_surf = self.font_name.render(self.speaker, True, (220, 160, 255))
             surface.blit(name_surf, (self.box_rect.x + 14, self.box_rect.y - 24))
 
-        text = self.lines[self.current] if self.current < len(self.lines) else ""
-        for i, line in enumerate(text.split("\n")):
-            text_surf = self.font_text.render(line, True, config.COLOR_UI_TEXT)
-            surface.blit(text_surf, (self.box_rect.x + 14, self.box_rect.y + 14 + i * 22))
+        raw = self.lines[self.current] if self.current < len(self.lines) else ""
+        max_w = self.box_rect.width - 28
+        wrapped = []
+        for line in raw.split("\n"):
+            words = line.split()
+            cur = ""
+            for w in words:
+                test = cur + (" " if cur else "") + w
+                if self.font_text.size(test)[0] > max_w:
+                    wrapped.append(cur)
+                    cur = w
+                else:
+                    cur = test
+            if cur:
+                wrapped.append(cur)
+        for i, line in enumerate(wrapped):
+            surface.blit(self.font_text.render(line, True, config.COLOR_UI_TEXT),
+                         (self.box_rect.x + 14, self.box_rect.y + 14 + i * 22))
 
         remaining = len(self.lines) - self.current - 1
         hint = "[ E / Space — далее ]" if remaining > 0 else "[ E / Space — закрыть ]"
